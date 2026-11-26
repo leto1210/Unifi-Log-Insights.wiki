@@ -14,18 +14,19 @@ Schema migration failed
 
 The runtime `ALTER DATABASE … SET log_autovacuum_min_duration` migration needs superuser privilege to succeed on the target DB and can also fail when the current session doesn't allow it. Fixed in v3.8.0-beta.2+ — the migration is now best-effort (warns and continues). If you're on beta.1 or you built from a commit older than 4c7e45f, upgrade.
 
-## Bulk syslog toggle fails with "Bulk update failed. One or more policies could not be processed."
+## Firewall policies without an id
 
-Log signature:
+Some UniFi controllers return firewall policies from the Integration API without an `id` field — usually legacy rules that the zone-based firewall migration did not fully convert. Their logging cannot be toggled from Insights Plus because there is nothing to PATCH.
 
-```
-KeyError: 'id'
-    at unifi_api.py:… in bulk_patch_logging
-```
+What you see:
 
-Some UDM firewall policies come from the Integration API without an `id` field — they can't be PATCHed. Fixed in v3.8.0-beta.3+ (PR #32): the UI no longer offers a toggle for those policies, and the backend skips them gracefully. Upgrade to the current image.
+- **Firewall Rules** shows a yellow notice with the number of such policies. They stay in the zone matrix (the gateway still enforces them), but their syslog toggle is disabled.
+- **Log detail → Rule Logging** shows "Legacy rule …" when the only matching policy has no id.
+- Container logs, once per distinct set: `Integration API returned N firewall policies without an id`.
 
-If you still see it after upgrading: `docker logs unifi-log-insight | grep "skipping item with no id"` — the log line dumps the raw policy so we can characterise a new case. Open an issue with the output.
+Fix: toggle syslog for that rule in the UniFi Network app, or recreate the rule there so the controller assigns it an id. The API rejects any non-UUID policy id with `400 Invalid firewall policy id`; in a bulk update those items are counted as failed and the rest still apply.
+
+Older images (before v3.8.0-beta.3) crashed the bulk toggle with `KeyError: 'id'` in `bulk_patch_logging`; upgrade if you see that.
 
 ## Ingestion runs but the health check reports 0 logs
 
@@ -37,6 +38,16 @@ If you still see it after upgrading: `docker logs unifi-log-insight | grep "skip
 ## `duplicate key value violates unique constraint` in `_ensure_schema` on boot
 
 Benign — the schema migration retries on rare startup races between the receiver and the API process both trying to run `_ensure_schema` at the same time. There's an advisory lock but the second process still tries the DDL before giving up. If the container comes up healthy afterwards, ignore.
+
+## Dashboard shows "Failed to load…" after a large retention delete
+
+Symptom: `/api/stats/*` (and 24h/7d map queries) return `500` with `QueryCanceled: canceling statement due to statement timeout` in the app log, shortly after a retention run that deleted millions of rows.
+
+Cause: the delete left tens of millions of dead tuples; the autovacuum that follows saturates disk I/O and, until autoanalyze runs, the planner statistics are stale. Check progress with `SELECT phase, heap_blks_scanned, heap_blks_vacuumed, heap_blks_total FROM pg_stat_progress_vacuum;` and `n_dead_tup` / `last_autoanalyze` in `pg_stat_user_tables`.
+
+What to do: use the 1h/6h ranges until the vacuum finishes (can take 45+ minutes on ~80M rows), then click **Refresh Statistics** in Settings > Data if `last_autoanalyze` is still empty. To avoid a single huge burst, `RETENTION_MAX_DELETE_PER_PASS` (default 5M rows) caps each pass — see [Configuration](Configuration.md#retention).
+
+Lasting fix: migrate the table to daily partitions, so retention drops whole days instead of deleting rows — see [Logs table partitioning](Logs-Partitioning).
 
 ## Retention cleanup log shows deletes but disk usage doesn't drop
 

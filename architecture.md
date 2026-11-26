@@ -188,7 +188,7 @@ flowchart TD
         direction TB
         S1["Every 15 min:<br>log_stats()<br>db.get_stats() + enricher.get_stats()"]
         S2["Every 15 min:<br>refresh_wan_ip()<br>db.detect_wan_ip()<br>db.detect_gateway_ips()"]
-        S3["Daily 03:00:<br>retention_cleanup()<br>Delete logs > 60d<br>Delete DNS > 10d"]
+        S3["Daily 03:00:<br>retention_cleanup()<br>Delete logs > 60d<br>Delete DNS > 10d<br>(capped per pass)"]
         S4["Daily 03:30:<br>auth_cleanup()<br>Clean audit_log"]
         S5["Daily 04:00:<br>pull_blacklist()<br>AbuseIPDB top 10k IPs"]
     end
@@ -233,7 +233,13 @@ flowchart TD
     REQ["HTTP Request<br>:8090 to :8000"] --> CORS["DualCORSMiddleware<br>Cookie-auth: same-origin<br>Token-auth: permissive"]
     CORS --> AUTH["AuthMiddleware"]
 
-    AUTH --> A1{"Public path?<br>/auth/login, /auth/setup<br>/health"}
+    AUTH --> DISABLED{"AUTH_ENABLED=false?"}
+    DISABLED -- Yes --> ROUTER
+    DISABLED -- No --> BOOT{"First admin exists?"}
+    BOOT -- No --> BOOTPATH{"Bootstrap path?<br>/health, /auth/status,<br>/auth/setup"}
+    BOOTPATH -- Yes --> ROUTER
+    BOOTPATH -- No --> A5
+    BOOT -- Yes --> A1{"Public path?<br>/auth/login, /auth/setup,<br>/auth/status, /setup/status,<br>/health"}
     A1 -- Yes --> ROUTER
     A1 -- No --> A2{"Session cookie<br>or Bearer token?"}
     A2 -- Cookie --> A3["Validate session<br>Check role (admin/viewer)"]
@@ -349,3 +355,48 @@ flowchart LR
     style UI fill:#4a90d9,color:#fff
     style PATTERNS fill:#95a5a6,color:#fff
 ```
+
+## 8. Receiver Module Layout
+
+The Python backend lives under `receiver/`. Two areas are split into packages;
+the rest are flat modules.
+
+```
+receiver/
+├── db/                         # PostgreSQL layer (was db.py)
+│   ├── __init__.py             # public API re-exports (from db import Database, ...)
+│   ├── core.py                 # Database class (pool, schema, ~50 methods)
+│   ├── connection.py           # build_conn_params, wait_for_postgres, is_external_db
+│   ├── config.py               # get_config/set_config, Fernet API-key crypto
+│   ├── schema.py               # POST_BOOT_INDEXES / POST_BOOT_DROPS
+│   ├── retention.py            # parse_retention_time/days, RetentionTimeConfig
+│   ├── logs_sql.py             # INSERT_COLUMNS, INSERT_SQL, count_logs
+│   └── exceptions.py           # AdGuardHostMismatch
+│
+├── unifi/                      # UniFi controller client (was unifi_api.py)
+│   ├── __init__.py             # re-exports UniFiAPI, UniFiPermissionError
+│   ├── core.py                 # UniFiAPI class (session/auth/classic/integration/firewall)
+│   └── exceptions.py           # UniFiPermissionError
+├── unifi_api.py                # compat shim: re-exports from unifi/ for legacy imports
+│
+├── main.py                     # FastAPI + syslog UDP server + background loops
+├── api.py                      # HTTP route wiring (delegates to routes/)
+├── deps.py                     # FastAPI dependency injection
+├── services.py                 # shared service singletons
+├── parsers.py                  # syslog line parsers (firewall, DHCP, Wi-Fi, ...)
+├── enrichment.py               # GeoIP / ASN / rDNS / threat enrichment pipeline
+├── backfill.py                 # historical enrichment + WAN IP backfill jobs
+├── query_helpers.py            # SQL helpers for API endpoints
+├── firewall_policy_matcher.py  # log-to-policy matching
+├── ip_identity.py              # WAN/gateway/local IP classification
+├── blacklist.py                # threat IP blocklist helpers
+├── adguard_poller.py           # AdGuard Home DNS log poller
+├── pihole_api.py               # Pi-hole DNS log poller
+└── routes/                     # per-domain FastAPI route modules
+```
+
+**Import convention** — modules import from the top level (`from db import ...`,
+`from unifi import ...`); the working directory is `receiver/` in the container
+(`WORKDIR /app` copies files flat) and under `pytest`. Both `from db import X`
+and `from unifi_api import UniFiAPI` still work post-split via package
+`__init__.py` re-exports and the `unifi_api.py` shim.
